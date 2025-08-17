@@ -1,4 +1,4 @@
-"""WebRTC VAD implementation for lightweight speech detection."""
+"""WebRTC VAD implementation."""
 
 import logging
 from typing import Optional
@@ -6,203 +6,196 @@ from typing import Optional
 import numpy as np
 import webrtcvad
 
-from ..types import VADConfig, VADProcessor
 from .base import BaseVAD
+from ..types import VADConfig
+
 
 logger = logging.getLogger(__name__)
 
 
 class WebRTCVAD(BaseVAD):
-    """Lightweight VAD using WebRTC algorithm.
+    """WebRTC Voice Activity Detection implementation.
     
-    WebRTC VAD provides fast, lightweight voice activity detection using
-    traditional signal processing techniques. It's perfect as a fallback
-    or for resource-constrained environments.
-    
-    Features:
-    - Ultra-low latency (<0.1ms per frame)
-    - Minimal memory footprint (~1MB)
-    - No dependencies on ML frameworks
-    - Battle-tested in production
-    - CPU-only processing
+    Uses the WebRTC VAD library for traditional signal processing-based
+    voice activity detection. Fast and lightweight but less accurate than
+    neural approaches.
     """
     
     def __init__(self, config: VADConfig):
-        super().__init__(config)
-        self.vad: Optional[webrtcvad.Vad] = None
-        self.aggressiveness = config.webrtc_aggressiveness
-        self.frame_duration_ms = config.webrtc_frame_duration_ms
-        self._sample_rate = 16000  # WebRTC VAD expects 16kHz
-        self._frame_buffer = bytearray()
-        self._initialized = False
-        
-        # Calculate required frame size in bytes
-        self._frame_size_samples = int(self._sample_rate * self.frame_duration_ms / 1000)
-        self._frame_size_bytes = self._frame_size_samples * 2  # 16-bit = 2 bytes per sample
-        
-        logger.info(
-            f"Initializing WebRTC VAD with aggressiveness={self.aggressiveness}, "
-            f"frame_duration={self.frame_duration_ms}ms"
-        )
-    
-    async def initialize(self) -> None:
         """Initialize WebRTC VAD.
         
-        Creates and configures the WebRTC VAD instance.
-        This is called automatically by the AudioStreamManager.
+        Args:
+            config: VAD configuration
         """
-        if self._initialized:
+        super().__init__(config.sensitivity)
+        self.config = config
+        self.vad: Optional[webrtcvad.Vad] = None
+        self.sample_rate = 16000  # WebRTC VAD expects 8kHz, 16kHz, 32kHz, or 48kHz
+        self.frame_duration_ms = config.webrtc_frame_duration_ms
+        self.aggressiveness = config.webrtc_aggressiveness
+        
+        # Calculate frame size in samples
+        self.frame_size = int(self.sample_rate * self.frame_duration_ms / 1000)
+        
+        # Internal state for smoothing
+        self._audio_buffer = np.array([], dtype=np.int16)
+        self._speech_frames = []
+        self._speech_frame_window = 5  # Number of frames to consider
+        self._speech_threshold = 0.6  # Fraction of frames that must be speech
+        
+    async def initialize(self) -> None:
+        """Initialize the WebRTC VAD."""
+        if self._is_initialized:
             return
             
         try:
             logger.info("Initializing WebRTC VAD...")
             
-            # Create WebRTC VAD instance
+            # Create VAD instance
             self.vad = webrtcvad.Vad()
             
-            # Set aggressiveness level (0-3)
-            # 0: Least aggressive, more likely to classify audio as speech
-            # 3: Most aggressive, less likely to classify audio as speech
+            # Set aggressiveness (0-3, higher = more aggressive)
             self.vad.set_mode(self.aggressiveness)
             
             # Validate frame duration
             if self.frame_duration_ms not in [10, 20, 30]:
                 logger.warning(
-                    f"WebRTC VAD frame duration {self.frame_duration_ms}ms is not optimal. "
+                    f"WebRTC VAD frame duration {self.frame_duration_ms}ms not optimal. "
                     "Recommended: 10, 20, or 30ms"
                 )
-            
-            self._initialized = True
-            logger.info("WebRTC VAD initialization complete")
+                
+            self._is_initialized = True
+            logger.info(
+                f"WebRTC VAD initialized (mode={self.aggressiveness}, "
+                f"frame_ms={self.frame_duration_ms})"
+            )
             
         except Exception as e:
             logger.error(f"Failed to initialize WebRTC VAD: {e}")
-            raise RuntimeError(f"WebRTC VAD initialization failed: {e}") from e
-    
+            raise
+            
     async def process_frame(self, audio_frame: np.ndarray) -> bool:
-        """Process audio frame for speech detection.
+        """Process audio frame and return speech detection result.
         
         Args:
-            audio_frame: Audio data as numpy array, shape (samples,) or (samples, channels)
+            audio_frame: Audio frame as numpy array (float32, normalized)
             
         Returns:
-            bool: True if speech is detected, False otherwise
-            
-        Raises:
-            RuntimeError: If VAD is not initialized
+            True if speech is detected, False otherwise
         """
-        if not self._initialized or self.vad is None:
-            raise RuntimeError("WebRTC VAD not initialized. Call initialize() first.")
+        self._ensure_initialized()
         
         try:
-            # Convert numpy array to bytes
-            audio_bytes = self._prepare_audio(audio_frame)
+            # Convert float32 to int16 for WebRTC VAD
+            audio_int16 = self._convert_to_int16(audio_frame)
             
-            # Add to frame buffer
-            self._frame_buffer.extend(audio_bytes)
+            # Add to buffer
+            self._audio_buffer = np.concatenate([self._audio_buffer, audio_int16])
             
             # Process complete frames
-            results = []
-            while len(self._frame_buffer) >= self._frame_size_bytes:
-                # Extract one frame
-                frame_bytes = bytes(self._frame_buffer[:self._frame_size_bytes])
-                self._frame_buffer = self._frame_buffer[self._frame_size_bytes:]
+            speech_detected = False
+            while len(self._audio_buffer) >= self.frame_size:
+                frame = self._audio_buffer[:self.frame_size]
+                self._audio_buffer = self._audio_buffer[self.frame_size:]
                 
-                # Process with WebRTC VAD
-                is_speech = self.vad.is_speech(frame_bytes, self._sample_rate)
-                results.append(is_speech)
+                # Check if frame contains speech
+                frame_has_speech = self._is_speech_frame(frame)
+                self._speech_frames.append(frame_has_speech)
                 
-                # Log detailed info in debug mode
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug(
-                        f"WebRTC VAD: frame_size={len(frame_bytes)}, "
-                        f"speech={is_speech}, aggressiveness={self.aggressiveness}"
-                    )
-            
-            # Return True if any frame contained speech
-            return any(results) if results else False
+                # Keep only recent frames
+                if len(self._speech_frames) > self._speech_frame_window:
+                    self._speech_frames = self._speech_frames[-self._speech_frame_window:]
+                    
+                # Determine overall speech detection based on recent frames
+                if len(self._speech_frames) >= 3:  # Need at least 3 frames
+                    speech_ratio = sum(self._speech_frames) / len(self._speech_frames)
+                    if speech_ratio >= self._speech_threshold:
+                        speech_detected = True
+                        
+            return speech_detected
             
         except Exception as e:
-            logger.error(f"WebRTC VAD processing error: {e}")
-            # Don't raise - return False to continue processing
+            logger.error(f"Error processing audio frame: {e}")
             return False
-    
-    def _prepare_audio(self, audio_frame: np.ndarray) -> bytes:
-        """Prepare audio for WebRTC VAD processing.
+            
+    def _convert_to_int16(self, audio_frame: np.ndarray) -> np.ndarray:
+        """Convert float32 audio to int16 for WebRTC VAD.
         
         Args:
-            audio_frame: Raw audio as numpy array
+            audio_frame: Float32 audio frame (normalized to [-1.0, 1.0])
             
         Returns:
-            bytes: Audio data as 16-bit PCM bytes
+            Int16 audio frame
         """
-        # Handle multi-channel audio (take first channel)
-        if audio_frame.ndim > 1:
-            audio_frame = audio_frame[:, 0]  # Take first channel
-        
-        # Resample from 48kHz to 16kHz if needed
-        # Simple decimation (take every 3rd sample: 48000/16000 = 3)
-        if len(audio_frame) > 0:
-            # Assume input is 48kHz, downsample to 16kHz
-            audio_frame = audio_frame[::3]  # Simple decimation
-        
-        # Normalize and convert to 16-bit integers
-        if audio_frame.dtype != np.int16:
-            # Assume input is float in [-1, 1] range
-            if audio_frame.dtype == np.float32 or audio_frame.dtype == np.float64:
-                # Convert float [-1, 1] to int16
-                audio_frame = (audio_frame * 32767).astype(np.int16)
-            else:
-                # Convert other integer types
-                audio_frame = audio_frame.astype(np.int16)
-        
-        # Convert to bytes
-        return audio_frame.tobytes()
-    
-    async def cleanup(self) -> None:
-        """Cleanup WebRTC VAD resources."""
-        if self.vad is not None:
-            # WebRTC VAD doesn't need explicit cleanup
-            self.vad = None
-        
-        # Clear frame buffer
-        self._frame_buffer.clear()
-        
-        self._initialized = False
-        logger.info("WebRTC VAD cleanup complete")
-    
-    def get_model_info(self) -> dict:
-        """Get information about the WebRTC VAD configuration.
-        
-        Returns:
-            dict: VAD configuration and status
-        """
-        return {
-            "status": "initialized" if self._initialized else "not_initialized",
-            "model_type": "webrtc_vad",
-            "aggressiveness": self.aggressiveness,
-            "frame_duration_ms": self.frame_duration_ms,
-            "sample_rate": self._sample_rate,
-            "frame_size_bytes": self._frame_size_bytes,
-            "frame_size_samples": self._frame_size_samples,
-            "buffer_size": len(self._frame_buffer)
-        }
-    
-    def update_aggressiveness(self, new_aggressiveness: int) -> None:
-        """Update VAD aggressiveness dynamically.
+        try:
+            # Ensure we're working with float32
+            audio_float = audio_frame.astype(np.float32)
+            
+            # Clamp to [-1.0, 1.0] to prevent overflow
+            audio_float = np.clip(audio_float, -1.0, 1.0)
+            
+            # Convert to int16
+            audio_int16 = (audio_float * 32767).astype(np.int16)
+            
+            return audio_int16
+            
+        except Exception as e:
+            logger.error(f"Error converting audio to int16: {e}")
+            # Return silence as fallback
+            return np.zeros(len(audio_frame), dtype=np.int16)
+            
+    def _is_speech_frame(self, frame: np.ndarray) -> bool:
+        """Check if a frame contains speech using WebRTC VAD.
         
         Args:
-            new_aggressiveness: New aggressiveness level (0-3)
+            frame: Audio frame (int16)
+            
+        Returns:
+            True if frame contains speech
         """
-        if not 0 <= new_aggressiveness <= 3:
-            raise ValueError(f"Aggressiveness must be between 0 and 3, got {new_aggressiveness}")
+        try:
+            # Convert numpy array to bytes
+            frame_bytes = frame.tobytes()
+            
+            # Use WebRTC VAD to detect speech
+            is_speech = self.vad.is_speech(frame_bytes, self.sample_rate)
+            
+            return bool(is_speech)
+            
+        except Exception as e:
+            logger.error(f"Error in WebRTC VAD speech detection: {e}")
+            return False
+            
+    async def cleanup(self) -> None:
+        """Cleanup resources."""
+        try:
+            self.vad = None
+            self._audio_buffer = np.array([], dtype=np.int16)
+            self._speech_frames.clear()
+            
+            logger.info("WebRTC VAD cleanup completed")
+            
+        except Exception as e:
+            logger.error(f"Error during WebRTC VAD cleanup: {e}")
+            
+    def set_aggressiveness(self, mode: int) -> None:
+        """Set VAD aggressiveness mode.
         
-        old_aggressiveness = self.aggressiveness
-        self.aggressiveness = new_aggressiveness
-        
-        if self.vad is not None:
-            self.vad.set_mode(new_aggressiveness)
-        
-        logger.info(
-            f"Updated WebRTC VAD aggressiveness: {old_aggressiveness} -> {new_aggressiveness}"
-        )
+        Args:
+            mode: Aggressiveness level (0-3)
+                0: Quality mode - least aggressive
+                1: Low bitrate mode
+                2: Aggressive mode
+                3: Very aggressive mode - most aggressive
+        """
+        if not (0 <= mode <= 3):
+            raise ValueError("Aggressiveness mode must be between 0 and 3")
+            
+        self.aggressiveness = mode
+        if self.vad:
+            self.vad.set_mode(mode)
+            logger.info(f"WebRTC VAD aggressiveness set to {mode}")
+            
+    def __str__(self) -> str:
+        """String representation."""
+        return f"WebRTCVAD(mode={self.aggressiveness}, frame_ms={self.frame_duration_ms})"

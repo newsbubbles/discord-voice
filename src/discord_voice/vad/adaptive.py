@@ -1,4 +1,4 @@
-"""Adaptive VAD that switches between implementations for optimal performance."""
+"""Adaptive VAD implementation combining multiple approaches."""
 
 import asyncio
 import logging
@@ -6,264 +6,239 @@ from typing import Optional
 
 import numpy as np
 
-from ..types import VADConfig, VADProcessor
 from .base import BaseVAD
 from .silero import SileroVAD
 from .webrtc import WebRTCVAD
+from ..types import VADConfig
+
 
 logger = logging.getLogger(__name__)
 
 
 class AdaptiveVAD(BaseVAD):
-    """Adaptive VAD that intelligently switches between implementations.
+    """Adaptive Voice Activity Detection implementation.
     
-    This VAD implementation provides the best of both worlds:
-    - Primary: Silero VAD for high accuracy
-    - Fallback: WebRTC VAD for reliability
-    
-    Features:
-    - Automatic fallback on errors
-    - Performance monitoring
-    - Dynamic switching based on conditions
-    - Seamless error recovery
+    Combines Silero VAD (primary) with WebRTC VAD (fallback) for
+    robust speech detection. Falls back to WebRTC if Silero fails
+    to initialize or encounters errors.
     """
     
     def __init__(self, config: VADConfig):
-        super().__init__(config)
-        self.config = config
-        
-        # Initialize both VAD implementations
-        self.primary_vad = SileroVAD(config)
-        self.fallback_vad = WebRTCVAD(config)
-        
-        # State management
-        self.use_fallback = False
-        self.primary_error_count = 0
-        self.max_errors_before_fallback = 5
-        self.last_error: Optional[Exception] = None
-        
-        # Performance tracking
-        self.primary_success_count = 0
-        self.fallback_usage_count = 0
-        
-        logger.info("Initializing Adaptive VAD with Silero primary and WebRTC fallback")
-    
-    async def initialize(self) -> None:
-        """Initialize both VAD implementations."""
-        logger.info("Initializing Adaptive VAD components...")
-        
-        # Try to initialize primary VAD (Silero)
-        try:
-            await self.primary_vad.initialize()
-            logger.info("Primary VAD (Silero) initialized successfully")
-        except Exception as e:
-            logger.warning(f"Primary VAD (Silero) initialization failed: {e}")
-            self.use_fallback = True
-            self.last_error = e
-        
-        # Always initialize fallback VAD (WebRTC)
-        try:
-            await self.fallback_vad.initialize()
-            logger.info("Fallback VAD (WebRTC) initialized successfully")
-        except Exception as e:
-            logger.error(f"Fallback VAD (WebRTC) initialization failed: {e}")
-            if self.use_fallback:
-                # Both failed - this is a critical error
-                raise RuntimeError("Both primary and fallback VAD initialization failed") from e
-        
-        if self.use_fallback:
-            logger.warning("Starting with fallback VAD due to primary initialization failure")
-        else:
-            logger.info("Adaptive VAD initialization complete - using primary VAD")
-    
-    async def process_frame(self, audio_frame: np.ndarray) -> bool:
-        """Process audio frame using adaptive VAD selection.
+        """Initialize Adaptive VAD.
         
         Args:
-            audio_frame: Audio data as numpy array
+            config: VAD configuration
+        """
+        super().__init__(config.sensitivity)
+        self.config = config
+        
+        # VAD processors
+        self.silero_vad: Optional[SileroVAD] = None
+        self.webrtc_vad: Optional[WebRTCVAD] = None
+        self.current_vad: Optional[BaseVAD] = None
+        
+        # State tracking
+        self._silero_available = False
+        self._webrtc_available = False
+        self._fallback_active = False
+        
+        # Performance tracking
+        self._silero_errors = 0
+        self._max_silero_errors = 5  # Switch to WebRTC after this many errors
+        
+    async def initialize(self) -> None:
+        """Initialize the adaptive VAD system."""
+        if self._is_initialized:
+            return
+            
+        logger.info("Initializing Adaptive VAD...")
+        
+        # Try to initialize Silero VAD first
+        await self._initialize_silero()
+        
+        # Always initialize WebRTC as fallback
+        await self._initialize_webrtc()
+        
+        # Select primary VAD
+        if self._silero_available:
+            self.current_vad = self.silero_vad
+            logger.info("Adaptive VAD using Silero as primary")
+        elif self._webrtc_available:
+            self.current_vad = self.webrtc_vad
+            self._fallback_active = True
+            logger.info("Adaptive VAD using WebRTC (Silero unavailable)")
+        else:
+            raise RuntimeError("Failed to initialize any VAD processor")
+            
+        self._is_initialized = True
+        logger.info("Adaptive VAD initialization complete")
+        
+    async def _initialize_silero(self) -> None:
+        """Initialize Silero VAD."""
+        try:
+            self.silero_vad = SileroVAD(self.config)
+            await self.silero_vad.initialize()
+            self._silero_available = True
+            logger.info("Silero VAD initialized successfully")
+            
+        except Exception as e:
+            logger.warning(f"Failed to initialize Silero VAD: {e}")
+            self.silero_vad = None
+            self._silero_available = False
+            
+    async def _initialize_webrtc(self) -> None:
+        """Initialize WebRTC VAD."""
+        try:
+            self.webrtc_vad = WebRTCVAD(self.config)
+            await self.webrtc_vad.initialize()
+            self._webrtc_available = True
+            logger.info("WebRTC VAD initialized successfully")
+            
+        except Exception as e:
+            logger.error(f"Failed to initialize WebRTC VAD: {e}")
+            self.webrtc_vad = None
+            self._webrtc_available = False
+            
+    async def process_frame(self, audio_frame: np.ndarray) -> bool:
+        """Process audio frame with adaptive VAD selection.
+        
+        Args:
+            audio_frame: Audio frame as numpy array (float32, normalized)
             
         Returns:
-            bool: True if speech is detected, False otherwise
+            True if speech is detected, False otherwise
         """
-        # Try primary VAD first (unless we're in fallback mode)
-        if not self.use_fallback:
-            try:
-                result = await self.primary_vad.process_frame(audio_frame)
-                self.primary_success_count += 1
-                
-                # Reset error count on success
-                if self.primary_error_count > 0:
-                    logger.info("Primary VAD recovered, resetting error count")
-                    self.primary_error_count = 0
-                
-                return result
-                
-            except Exception as e:
-                self.primary_error_count += 1
-                self.last_error = e
-                
-                logger.warning(
-                    f"Primary VAD error ({self.primary_error_count}/{self.max_errors_before_fallback}): {e}"
-                )
-                
-                # Switch to fallback if too many errors
-                if self.primary_error_count >= self.max_errors_before_fallback:
-                    logger.error(
-                        f"Primary VAD failed {self.max_errors_before_fallback} times, "
-                        "switching to fallback mode"
-                    )
-                    self.use_fallback = True
+        self._ensure_initialized()
         
-        # Use fallback VAD
+        if not self.current_vad:
+            logger.error("No VAD processor available")
+            return False
+            
         try:
-            result = await self.fallback_vad.process_frame(audio_frame)
-            self.fallback_usage_count += 1
+            # Process with current VAD
+            result = await self.current_vad.process_frame(audio_frame)
+            
+            # Reset error count on success
+            if self.current_vad == self.silero_vad:
+                self._silero_errors = 0
+                
             return result
             
         except Exception as e:
-            logger.error(f"Fallback VAD also failed: {e}")
-            # If both fail, return False (no speech detected)
+            logger.error(f"Error in {type(self.current_vad).__name__}: {e}")
+            
+            # Handle Silero errors
+            if self.current_vad == self.silero_vad:
+                self._silero_errors += 1
+                
+                # Switch to WebRTC if too many Silero errors
+                if (self._silero_errors >= self._max_silero_errors and 
+                    self._webrtc_available and not self._fallback_active):
+                    
+                    logger.warning(
+                        f"Switching to WebRTC VAD after {self._silero_errors} Silero errors"
+                    )
+                    await self._switch_to_webrtc()
+                    
+                    # Try processing with WebRTC
+                    try:
+                        return await self.current_vad.process_frame(audio_frame)
+                    except Exception as e2:
+                        logger.error(f"WebRTC VAD also failed: {e2}")
+                        return False
+                        
             return False
-    
-    async def cleanup(self) -> None:
-        """Cleanup both VAD implementations."""
-        logger.info("Cleaning up Adaptive VAD...")
-        
-        # Cleanup primary VAD
-        try:
-            await self.primary_vad.cleanup()
-        except Exception as e:
-            logger.warning(f"Error cleaning up primary VAD: {e}")
-        
-        # Cleanup fallback VAD
-        try:
-            await self.fallback_vad.cleanup()
-        except Exception as e:
-            logger.warning(f"Error cleaning up fallback VAD: {e}")
-        
-        logger.info("Adaptive VAD cleanup complete")
-    
-    def get_status(self) -> dict:
-        """Get detailed status of the adaptive VAD system.
+            
+    async def _switch_to_webrtc(self) -> None:
+        """Switch to WebRTC VAD as fallback."""
+        if self._webrtc_available:
+            self.current_vad = self.webrtc_vad
+            self._fallback_active = True
+            logger.info("Switched to WebRTC VAD fallback")
+        else:
+            logger.error("Cannot switch to WebRTC VAD - not available")
+            
+    async def switch_to_silero(self) -> bool:
+        """Manually switch back to Silero VAD.
         
         Returns:
-            dict: Comprehensive status information
+            True if switch was successful, False otherwise
+        """
+        if not self._silero_available:
+            logger.warning("Cannot switch to Silero VAD - not available")
+            return False
+            
+        try:
+            # Test Silero with a dummy frame
+            dummy_frame = np.zeros(1024, dtype=np.float32)
+            await self.silero_vad.process_frame(dummy_frame)
+            
+            # Switch if test successful
+            self.current_vad = self.silero_vad
+            self._fallback_active = False
+            self._silero_errors = 0
+            
+            logger.info("Successfully switched back to Silero VAD")
+            return True
+            
+        except Exception as e:
+            logger.error(f"Failed to switch back to Silero VAD: {e}")
+            return False
+            
+    async def cleanup(self) -> None:
+        """Cleanup all VAD resources."""
+        try:
+            if self.silero_vad:
+                await self.silero_vad.cleanup()
+                
+            if self.webrtc_vad:
+                await self.webrtc_vad.cleanup()
+                
+            self.current_vad = None
+            self.silero_vad = None
+            self.webrtc_vad = None
+            
+            logger.info("Adaptive VAD cleanup completed")
+            
+        except Exception as e:
+            logger.error(f"Error during Adaptive VAD cleanup: {e}")
+            
+    @property
+    def is_using_silero(self) -> bool:
+        """Check if currently using Silero VAD."""
+        return self.current_vad == self.silero_vad
+        
+    @property
+    def is_using_webrtc(self) -> bool:
+        """Check if currently using WebRTC VAD."""
+        return self.current_vad == self.webrtc_vad
+        
+    @property
+    def is_fallback_active(self) -> bool:
+        """Check if fallback mode is active."""
+        return self._fallback_active
+        
+    @property
+    def silero_error_count(self) -> int:
+        """Get current Silero error count."""
+        return self._silero_errors
+        
+    def get_status(self) -> dict:
+        """Get detailed status information.
+        
+        Returns:
+            Dictionary with status information
         """
         return {
-            "current_vad": "fallback" if self.use_fallback else "primary",
-            "primary_vad": self.primary_vad.get_model_info(),
-            "fallback_vad": self.fallback_vad.get_model_info(),
-            "performance": {
-                "primary_success_count": self.primary_success_count,
-                "fallback_usage_count": self.fallback_usage_count,
-                "primary_error_count": self.primary_error_count,
-                "max_errors_before_fallback": self.max_errors_before_fallback
-            },
-            "last_error": str(self.last_error) if self.last_error else None,
-            "health": self._assess_health()
-        }
-    
-    def _assess_health(self) -> str:
-        """Assess the overall health of the VAD system.
-        
-        Returns:
-            str: Health status ("healthy", "degraded", "critical")
-        """
-        if not self.use_fallback and self.primary_error_count == 0:
-            return "healthy"
-        elif self.use_fallback and self.fallback_vad.get_model_info().get("status") == "initialized":
-            return "degraded"
-        else:
-            return "critical"
-    
-    async def force_primary_retry(self) -> bool:
-        """Force a retry of the primary VAD initialization.
-        
-        Returns:
-            bool: True if primary VAD was successfully reinitialized
-        """
-        if not self.use_fallback:
-            logger.info("Primary VAD is already active")
-            return True
-        
-        logger.info("Attempting to reinitialize primary VAD...")
-        
-        try:
-            # Cleanup and reinitialize primary VAD
-            await self.primary_vad.cleanup()
-            await self.primary_vad.initialize()
-            
-            # Reset state
-            self.use_fallback = False
-            self.primary_error_count = 0
-            self.last_error = None
-            
-            logger.info("Primary VAD successfully reinitialized")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Primary VAD reinitializtion failed: {e}")
-            self.last_error = e
-            return False
-    
-    def update_fallback_threshold(self, max_errors: int) -> None:
-        """Update the error threshold for switching to fallback.
-        
-        Args:
-            max_errors: Maximum errors before switching to fallback
-        """
-        if max_errors < 1:
-            raise ValueError("Max errors must be at least 1")
-        
-        old_threshold = self.max_errors_before_fallback
-        self.max_errors_before_fallback = max_errors
-        
-        logger.info(
-            f"Updated fallback threshold: {old_threshold} -> {max_errors}"
-        )
-    
-    async def test_both_vads(self, test_audio: np.ndarray) -> dict:
-        """Test both VAD implementations with the same audio.
-        
-        Args:
-            test_audio: Audio data for testing
-            
-        Returns:
-            dict: Test results from both VADs
-        """
-        results = {
-            "primary": {"status": "not_tested", "result": None, "error": None},
-            "fallback": {"status": "not_tested", "result": None, "error": None}
+            "current_vad": type(self.current_vad).__name__ if self.current_vad else None,
+            "silero_available": self._silero_available,
+            "webrtc_available": self._webrtc_available,
+            "fallback_active": self._fallback_active,
+            "silero_errors": self._silero_errors,
+            "max_errors_threshold": self._max_silero_errors
         }
         
-        # Test primary VAD
-        try:
-            primary_result = await self.primary_vad.process_frame(test_audio)
-            results["primary"] = {
-                "status": "success",
-                "result": primary_result,
-                "error": None
-            }
-        except Exception as e:
-            results["primary"] = {
-                "status": "error",
-                "result": None,
-                "error": str(e)
-            }
-        
-        # Test fallback VAD
-        try:
-            fallback_result = await self.fallback_vad.process_frame(test_audio)
-            results["fallback"] = {
-                "status": "success",
-                "result": fallback_result,
-                "error": None
-            }
-        except Exception as e:
-            results["fallback"] = {
-                "status": "error",
-                "result": None,
-                "error": str(e)
-            }
-        
-        return results
+    def __str__(self) -> str:
+        """String representation."""
+        current = type(self.current_vad).__name__ if self.current_vad else "None"
+        return f"AdaptiveVAD(current={current}, fallback={self._fallback_active})"
