@@ -59,6 +59,15 @@ class VADConfig(BaseModel):
     min_silence_duration_ms: int = Field(default=500, description="Minimum silence for chunk end")
     max_chunk_duration_ms: int = Field(default=30000, description="Maximum chunk duration")
     frame_duration_ms: int = Field(default=30, description="VAD frame duration")
+    
+    # Silero-specific configuration
+    silero_threshold: float = Field(default=0.5, description="Silero VAD threshold")
+    silero_model_path: Optional[str] = Field(default=None, description="Path to Silero model file")
+    silero_use_onnx: bool = Field(default=False, description="Use ONNX runtime instead of PyTorch")
+    
+    # WebRTC-specific configuration (for fallback)
+    webrtc_aggressiveness: int = Field(default=3, description="WebRTC VAD aggressiveness (0-3)")
+    webrtc_frame_duration_ms: int = Field(default=30, description="WebRTC frame duration (10, 20, or 30ms)")
 
 
 class ClientConfig(BaseModel):
@@ -75,6 +84,10 @@ class ClientConfig(BaseModel):
 
 class VADProcessor(Protocol):
     """Voice Activity Detection processor protocol."""
+    
+    async def initialize(self) -> None:
+        """Initialize the VAD processor."""
+        ...
     
     async def process_frame(self, audio_frame: np.ndarray) -> bool:
         """Process audio frame and return whether speech is detected."""
